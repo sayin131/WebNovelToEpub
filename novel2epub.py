@@ -178,11 +178,11 @@ def load(page, url, log=print, should_stop=lambda: False):
         if should_stop():
             raise Stopped()
         if waited == 0:
-            log("  Cloudflare check or any other popups - please click it in the browser window...")
+            log("  Cloudflare check - please click it in the browser window...")
         page.wait_for_timeout(1000)
         waited += 1
         if waited > 180:
-            raise RuntimeError("Cloudflare check or any other popups not passed in 3 minutes")
+            raise RuntimeError("Cloudflare check not passed in 3 minutes")
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
@@ -383,13 +383,25 @@ def clean_synopsis(t):
 def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
              output=None, delay=2.0, remove=(), log=print, should_stop=lambda: False,
              on_progress=lambda done, total: None, start=None, cover_path=None,
-             synopsis=None, auto_meta=True):
-    """Download chapters and write an EPUB. Returns the output path or None."""
+             synopsis=None, auto_meta=True, prior_chapters=None, skip_first=False, result=None):
+    """Download chapters and write an EPUB. Returns the output path or None.
+
+    prior_chapters: [(title, paragraphs)] downloaded earlier; they go before the new ones, so a
+                    continued download extends the same book.
+    skip_first:     the first page is only read to find the link to the next chapter (it is not saved).
+    result:         optional dict, filled with what happened (the library uses it to remember where you stopped).
+    """
     if not url and not toc:
         raise ValueError("Give a first-chapter URL or a novel page URL")
+    if result is None:
+        result = {}
+    result.clear()
+    result.update(new_chapters=[], first_url=None, last_url=None, last_title=None, next_url=None,
+                  finished=False, series_url=None, cover=None, synopsis="", output=None)
     removers = [re.compile(r, re.I) for r in remove if r.strip()]
     out = output or slug(title) + ".epub"
-    chapters, visited = [], set()
+    chapters, new_items, visited = [], [], set()
+    resume_url, finished, skipped_once = None, False, False
     synopsis = clean_synopsis(synopsis)
     cover = None
     if cover_path:
@@ -418,6 +430,7 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
                     toc, url = url, None
 
             if toc:
+                result["series_url"] = toc
                 log("Reading novel page...")
                 load(page, toc, log, should_stop)
                 links = [(chap_num(l), l) for l in page.evaluate(JS_TOC)]
@@ -446,6 +459,7 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
                     except Exception as e:
                         log(f"Could not fetch a synopsis automatically ({e}).")
 
+            resume_url = url
             guessed = False
             while url and len(chapters) < count:
                 if should_stop():
@@ -455,6 +469,7 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
                     log("Reached an already-visited page, stopping.")
                     break
                 visited.add(url)
+                resume_url = url                      # if we stop here, this is where to continue
                 log(f"[{len(chapters) + 1}] {url}")
                 data = None
                 for _ in (1, 2, 3):
@@ -467,6 +482,7 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
                 else:
                     if guessed:
                         log("  No further chapter found - reached the end.")
+                        finished, resume_url = True, None
                     else:
                         log("  Could not get chapter text (verification not passed, or the site "
                             "layout is unsupported). Stopping without saving this page.")
@@ -477,9 +493,15 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
                 if not paras:
                     log("  No text found on this page, stopping.")
                     break
-                chapters.append((data["title"], paras))
-                log(f"    {data['title']}  ({len(paras)} paragraphs)")
-                on_progress(len(chapters), count)
+
+                if skip_first and not skipped_once:
+                    log("    (already downloaded - only reading its link to the next chapter)")
+                else:
+                    chapters.append((data["title"], paras))
+                    new_items.append({"title": data["title"], "url": page.url, "paras": paras})
+                    log(f"    {data['title']}  ({len(paras)} paragraphs)")
+                    on_progress(len(chapters), count)
+                skipped_once = True
 
                 url, guessed = data["next"], False
                 if not url and toc:                      # no Next button: try chapter number + 1
@@ -488,6 +510,9 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
                     guessed = bool(url)
                     if url:
                         log("  (no Next button found, trying the next chapter number)")
+                resume_url = url
+                if not url:
+                    finished = True
                 if url:
                     page.wait_for_timeout(int(delay * 1000))
         except Stopped:
@@ -502,13 +527,32 @@ def download(url=None, toc=None, count=50, title="Web Novel", author="Unknown",
             except Exception:
                 pass
 
+    result.update(new_chapters=new_items, next_url=resume_url, finished=finished, cover=cover,
+                  synopsis=synopsis or "",
+                  first_url=new_items[0]["url"] if new_items else None,
+                  last_url=new_items[-1]["url"] if new_items else None,
+                  last_title=new_items[-1]["title"] if new_items else None)
     if not chapters:
-        log("Nothing downloaded.")
+        log("No new chapters yet." if (skip_first and finished) else "Nothing downloaded.")
         return None
-    build_epub(out, title, author, chapters, cover, synopsis)
+    all_chapters = list(prior_chapters or []) + chapters
+    build_epub(out, title, author, all_chapters, cover, synopsis)
+    result["output"] = out
     extras = [x for x, ok in (("cover", cover), ("synopsis", synopsis)) if ok]
-    log(f"Saved {len(chapters)} chapters{' with ' + ' and '.join(extras) if extras else ''} -> {out}")
+    book = f" ({len(all_chapters)} in the book)" if prior_chapters else ""
+    log(f"Saved {len(chapters)} chapters{book}{' with ' + ' and '.join(extras) if extras else ''} -> {out}")
     return out
+
+
+def _print_library(lib):
+    novels = lib.all()
+    if not novels:
+        print("The library is empty. Downloaded novels appear here.")
+        return
+    for n in novels:
+        print(f"{n['id']}  {n.get('title', '')}  [{n.get('site', '')}]  "
+              f"{n.get('chapters_total', 0)} chapters, last: {n.get('last_title') or '-'}"
+              f"{'  (finished)' if n.get('finished') else ''}")
 
 
 def main():
@@ -526,15 +570,54 @@ def main():
     ap.add_argument("--synopsis", help="synopsis text")
     ap.add_argument("--synopsis-file", help="text file containing the synopsis")
     ap.add_argument("--no-auto-meta", action="store_true", help="don't try to grab cover/synopsis from the novel page")
+    g = ap.add_argument_group("library")
+    g.add_argument("--list-library", action="store_true", help="show the novels you downloaded before")
+    g.add_argument("--continue", dest="cont", metavar="TITLE_OR_ID",
+                   help="carry on where a novel in the library stopped")
+    g.add_argument("--no-merge", action="store_true",
+                   help="with --continue: write a separate EPUB instead of adding to the existing one")
+    g.add_argument("--no-library", action="store_true", help="don't remember this download in the library")
     a = ap.parse_args()
+
+    import library as library_mod
+    lib = library_mod.Library()
+
+    if a.list_library:
+        _print_library(lib)
+        return
+    if a.cont:
+        matches = lib.search(a.cont)
+        if not matches:
+            sys.exit(f"No novel matching {a.cont!r} in the library (see --list-library).")
+        if len(matches) > 1:
+            sys.exit("More than one match, be more specific or use the id:\n  "
+                     + "\n  ".join(f"{m['id']}  {m['title']}" for m in matches))
+        entry = matches[0]
+        kw, params = lib.continue_kwargs(entry, count=a.count, delay=a.delay, merge=not a.no_merge)
+        res = {}
+        out = download(result=res, **kw)
+        lib.record_run(params, res)
+        if not out:
+            if res.get("finished"):
+                print("No new chapters yet.")
+                return
+            sys.exit(1)
+        return
+
     if not a.url and not a.toc:
-        ap.error("give a chapter URL or --toc NOVEL_PAGE_URL")
+        ap.error("give a chapter URL or --toc NOVEL_PAGE_URL (or use --list-library / --continue)")
     syn = a.synopsis
     if a.synopsis_file:
         with open(a.synopsis_file, encoding="utf-8") as f:
             syn = f.read()
-    if not download(a.url, a.toc, a.count, a.title, a.author, a.output, a.delay, a.remove,
-                    start=a.start, cover_path=a.cover, synopsis=syn, auto_meta=not a.no_auto_meta):
+    res = {}
+    out = download(a.url, a.toc, a.count, a.title, a.author, a.output, a.delay, a.remove,
+                   start=a.start, cover_path=a.cover, synopsis=syn, auto_meta=not a.no_auto_meta, result=res)
+    if out and not a.no_library:
+        lib.record_run(dict(title=a.title, author=a.author, source_url=a.toc or a.url,
+                            mode="toc" if a.toc else "chapter", folder=os.path.dirname(os.path.abspath(out)),
+                            remove=a.remove, synopsis=syn, cover_replace=bool(a.cover)), res)
+    if not out:
         sys.exit(1)
 
 
